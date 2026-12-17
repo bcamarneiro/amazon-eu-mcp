@@ -15,6 +15,9 @@ real Chrome window with its own profile and no login.
 
 Limits, enforced here and not in a prompt: one page at a time, DAILY_PAGES pages per day across all markets,
 only /dp/<ASIN> and /s?k= (never the rh= filters or /gp/offer-listing), no login, no cart, no purchase.
+Pages that opened fine are reused for RECENT_MIN minutes (same URL: no new page, not counted). Short share
+links (amzn.eu, amzn.to, a.co) are resolved with one request that does not follow the redirect; it counts
+as a page. If another session holds the one-page-at-a-time lock for WAIT_TURN seconds, the call gives up.
 Challenges: the JavaScript check (bm-verify) is waited out and the soft "continue shopping" form is clicked
 once, as a person would. Anything else (image captcha, AWS WAF, HTTP 429/503) stops the day: every page is
 refused until tomorrow or until `resume`.
@@ -34,6 +37,9 @@ import json
 import os
 import re
 import sys
+import time
+import urllib.error
+import urllib.request
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
@@ -55,6 +61,9 @@ PROFILE = HOME / "profile"
 STATE = HOME / "state.json"
 LOCK = HOME / "lock"
 DAILY_PAGES = int(os.environ.get("AMAZON_MCP_DAILY_PAGES") or 40)
+RECENT_MIN = 30  # the same page asked for again within this time does not go back to Amazon
+WAIT_TURN = 180  # seconds to wait for another session that has Amazon; a page with a captcha takes up to ~3 min
+SHORT_HOSTS = ("amzn.eu", "amzn.to", "a.co")  # share links from the Amazon app
 
 IMAGE_TEXTS = ("introduce los caracteres que ves", "enter the characters you see below",
                "introduza os caracteres", "type the characters you see")
@@ -63,6 +72,9 @@ SYMBOLS = (("zł", "PLN"), ("kr", "SEK"), ("£", "GBP"), ("€", "EUR"), ("eur",
 
 class Refusal(Exception):
     """What the caller is told, instead of trying again."""
+
+
+_recent: dict[str, tuple[float, str]] = {}  # URL -> (when, HTML) of the pages that opened fine, in this process
 
 
 # ---- limits -----------------------------------------------------------------------------------
@@ -86,7 +98,16 @@ def turn():
     """One page at a time, even with several sessions open. The page is counted before it is opened."""
     PROFILE.mkdir(parents=True, exist_ok=True)
     with open(LOCK, "w") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        end = time.time() + WAIT_TURN
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() > end:
+                    raise Refusal(f"Another session is opening Amazon pages and I waited {WAIT_TURN:g} s. "
+                                  "Try again in a moment.") from None
+                time.sleep(0.5)
         s = read_state()
         if s["challenge"]:
             raise Refusal(f"Amazon turned me away earlier today ({s['challenge']}). Stopped until tomorrow.")
@@ -173,7 +194,10 @@ def navigate(url: str) -> tuple[str, int, str]:
 
 
 def open_page(url: str) -> str:
-    """The page HTML, checked: same site, alive, and not swapped for the home page."""
+    """The page HTML, checked: same site, alive, and not swapped for the home page.
+    A page that opened fine less than RECENT_MIN minutes ago comes from memory: it is not counted or fetched."""
+    if (r := _recent.get(url)) and time.time() - r[0] < RECENT_MIN * 60:
+        return r[1]
     host = urlparse(url).hostname or ""
     with turn():
         html, code, final = navigate(url)
@@ -187,6 +211,9 @@ def open_page(url: str) -> str:
             write_state(s)
             raise Refusal("Amazon served its home page instead of the product: that is how it turns away a "
                           "client it does not accept. Stopped until tomorrow.")
+    _recent[url] = (time.time(), html)
+    while len(_recent) > 10:  # each product page is ~2 MB
+        _recent.pop(next(iter(_recent)))
     return html
 
 
@@ -208,14 +235,44 @@ def market(m: str | None) -> str:
 def parse_asin(text: str) -> tuple[str | None, str]:
     """(market, ASIN) from a link to one of the MARKETS sites; (None, ASIN) if only the code is given."""
     t = text.strip()
-    if re.fullmatch(r"[A-Z0-9]{10}", t):
-        return None, t
+    # Lowercase only what looks like an ASIN (B0...) or an ISBN-10: "headphones" also has ten letters.
+    if re.fullmatch(r"[A-Z0-9]{10}", t) or re.fullmatch(r"b0[a-z0-9]{8}|\d{9}[\dx]", t, re.I):
+        return None, t.upper()
     u = urlparse(t if "://" in t else "https://" + t)
-    m = re.search(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})(?:[/?]|$)", u.path + "/")
+    m = re.search(r"/(?:dp|gp/product|gp/aw/d)/([A-Za-z0-9]{10})(?:[/?]|$)", u.path + "/")
     for k, (host, _) in MARKETS.items():
         if m and u.hostname in (host, host.removeprefix("www.")):
-            return k, m.group(1)
+            return k, m.group(1).upper()
     raise Refusal(f"'{text[:80]}' is neither an ASIN nor a product link from a supported Amazon site.")
+
+
+def follow_short_link(url: str) -> str:
+    """Where a share link (amzn.eu/d/...) points: one request, without following the redirect.
+    It counts as a page."""
+    class NoFollow(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    with turn():
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            urllib.request.build_opener(NoFollow).open(req, timeout=15)
+            target = None
+        except urllib.error.HTTPError as e:  # the 301 lands here, because it is not followed
+            target = (e.headers or {}).get("Location")
+        if not target:
+            raise Refusal("I could not follow the short link. Send the full link to the product page.")
+        return target
+
+
+def resolve_target(text: str) -> tuple[str | None, str]:
+    """Like parse_asin(), but accepts the share text from the app ("Product name https://amzn.eu/d/...")."""
+    t = text.strip()
+    for m in re.finditer(r"(?:https?://)?(?:www\.)?([a-z0-9.-]+)(/\S*)", t, re.I):
+        if m.group(1).lower() in SHORT_HOSTS:
+            return parse_asin(follow_short_link(f"https://{m.group(1).lower()}{m.group(2)}"))
+    if (u := re.search(r"https?://\S+", t)) and not re.fullmatch(r"https?://\S+", t):
+        t = u.group(0)  # the name before the link does not matter
+    return parse_asin(t)
 
 
 def parse_price(text: str | None) -> float | None:
@@ -337,7 +394,8 @@ def parse_search(html: str, limit: int, m: str = "de") -> list[dict]:
             "prime": bool(c.select_one("i.a-icon-prime")),
             "delivery": _text(c, '[data-cy="delivery-recipe"]'),
             "other_offers": _text(c, '[data-cy="secondary-offer-recipe"]'),
-            "sponsored": bool(c.select_one(".puis-sponsored-label-text, .s-sponsored-label-text")),
+            "sponsored": bool(c.select_one(".puis-sponsored-label-text, .s-sponsored-label-text, a[href*='/sspa/click']")
+                              or "AdHolder" in (c.get("class") or [])),
         })
         if len(out) >= limit:
             break
@@ -466,9 +524,17 @@ def page_warning(parsed: list[dict]) -> str | None:
     return None
 
 
+FIRST_ORDER = re.compile(r"first (?:eligible )?order|primer pedido|première commande|erste[nr]? Bestellung|"
+                         r"primo ordine|pierwsze zamówienie|första beställning|eerste bestelling", re.I)
+
+
 def shipping_cost(delivery: str | None) -> float | None:
-    """"FREE delivery..." to 0; "€10.41 delivery...", "EUR 18.09 delivery", "Livraison à 3,99 €" to the amount."""
+    """"FREE delivery..." to 0; "€10.41 delivery...", "EUR 18.09 delivery", "Livraison à 3,99 €" to the amount.
+    "FREE delivery ... on your first order" gives None: it is for people who never bought, and without an
+    account the normal cost does not show."""
     t = delivery or ""
+    if FIRST_ORDER.search(t):
+        return None
     free = re.search(r"\b(free|gratis|gratuit[ea]?|kostenlos|gratuita|darmowa)\b", t, re.I)
     money = re.search(r"(?:€|EUR)\s?(\d[\d.,]*)|(\d[\d.,]*)\s?€", t)
     if free and (not money or free.start() < money.start()):
@@ -480,7 +546,7 @@ def shipping_cost(delivery: str | None) -> float | None:
 
 def search(query: str, market_: str | None = None, count: int = 10, page: int = 1,
            order: str = "relevance", min_price: float | None = None, max_price: float | None = None,
-           min_rating: float | None = None) -> dict:
+           min_rating: float | None = None, include_sponsored: bool = False) -> dict:
     if not query.strip():
         raise Refusal("Nothing to search for.")
     m = market(market_)
@@ -500,7 +566,8 @@ def search(query: str, market_: str | None = None, count: int = 10, page: int = 
     r = [x for x in parsed  # the URL params are a hint to Amazon; the same filter is applied here
          if (min_price is None or (x["price"] or 0) >= min_price)
          and (max_price is None or (x["price"] is not None and x["price"] <= max_price))
-         and (min_rating is None or (x["rating"] or 0) >= min_rating)][:max(1, min(count, 30))]
+         and (min_rating is None or (x["rating"] or 0) >= min_rating)
+         and (include_sponsored or not x["sponsored"])][:max(1, min(count, 30))]
     if not r:
         raise Refusal(f"Read {len(parsed)} results and none passed the filters." if parsed else
                       "Read no results: either there are none, or Amazon changed the page layout.")
@@ -512,7 +579,7 @@ def search(query: str, market_: str | None = None, count: int = 10, page: int = 
 
 def product(link_or_asin: str, market_: str | None = None) -> dict:
     """market_ wins over the link, so the same ASIN can be compared across sites."""
-    from_link, asin = parse_asin(link_or_asin)
+    from_link, asin = resolve_target(link_or_asin)
     m = market(market_) if market_ else (from_link or market(None))
     host = MARKETS[m][0]
     r = parse_product(open_page(f"https://{host}/dp/{asin}"), asin, m)
@@ -527,7 +594,7 @@ def product(link_or_asin: str, market_: str | None = None) -> dict:
 
 def compare(link_or_asin: str, markets: list[str] | None = None) -> dict:
     """The same ASIN on each site, one page per market, sorted by price plus shipping."""
-    _, asin = parse_asin(link_or_asin)
+    _, asin = resolve_target(link_or_asin)
     ms = [market(x) for x in (markets or EUR_MARKETS)]
     offers, left_out, name = [], [], None
     for m in ms:
@@ -550,6 +617,8 @@ def compare(link_or_asin: str, markets: list[str] | None = None) -> dict:
         offers.append({"market": m, "price": r["price"], "shipping": shipping,
                        "total": round(r["price"] + shipping, 2) if shipping is not None else None,
                        "seller": r["seller"], "shipped_by": r["shipped_by"], "delivery": r["delivery"],
+                       "note": ("Free shipping on the first order only: the normal cost does not show without "
+                                "an account." if FIRST_ORDER.search(r["delivery"] or "") else None),
                        "link": r["link"]})
     offers.sort(key=lambda o: (o["total"] is None, o["total"] or o["price"]))
     return {"asin": asin, "name": name, "cheapest": offers[0] if offers else None, "offers": offers,
@@ -583,25 +652,31 @@ def server():
     @s.tool(name="search")
     async def _search(query: str, market: str | None = None, count: int = 10, page: int = 1,
                       order: str = "relevance", min_price: float | None = None,
-                      max_price: float | None = None, min_rating: float | None = None) -> dict:
+                      max_price: float | None = None, min_rating: float | None = None,
+                      include_sponsored: bool = False) -> dict:
         """Search results: name, ASIN, link, price and currency, struck-through list price and the name the page
         gives it ("Recommended", "Median"...), unit price (€/kg...) and unit, rating, rating count, badge, coupon,
         delivery. market: es, fr, de, it, nl, be, pl, se, uk, us (default from AMAZON_MCP_MARKET). order:
-        relevance, price_asc, price_desc, rating, newest. Does not say who sells it: that is on the product page."""
-        return await run(search, query, market, count, page, order, min_price, max_price, min_rating)
+        relevance, price_asc, price_desc, rating, newest. Sponsored results are left out unless
+        include_sponsored=True. Does not say who sells it: that is on the product page."""
+        return await run(search, query, market, count, page, order, min_price, max_price, min_rating,
+                         include_sponsored)
 
     @s.tool(name="product")
     async def _product(link_or_asin: str, market: str | None = None) -> dict:
         """A product page: price, list price and discount, unit price, seller, who ships it, delivery, rating,
         features, technical details (in the page's language), bestseller rank, category, image, variants
         (colour, size... each with its own ASIN) and the top reviews. With market, opens the same ASIN on that
-        site. Without a buy box it falls back to a search for the ASIN."""
+        site. Without a buy box it falls back to a search for the ASIN. Accepts the ASIN, the link, or the app's
+        share text with a short link (amzn.eu/d/...). The same page asked for within 30 minutes does not go
+        back to Amazon."""
         return await run(product, link_or_asin, market)
 
     @s.tool(name="compare")
     async def _compare(link_or_asin: str, markets: list[str] | None = None) -> dict:
         """The same product on several sites (es, de, fr, it, nl, be by default), sorted by price plus
-        shipping. One page per market; whatever is left out says why."""
+        shipping. Free shipping on the first order only counts as unknown (it goes last, with a note). One page
+        per market; whatever is left out says why. Accepts the same inputs as product."""
         return await run(compare, link_or_asin, markets)
 
     @s.tool(name="status")
