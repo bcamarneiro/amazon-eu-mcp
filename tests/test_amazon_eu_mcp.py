@@ -414,3 +414,95 @@ def test_warns_when_the_page_seems_to_have_changed(monkeypatch):
     r = am.parse_product(product_page("", "FREE delivery"), "B09NHV3CK9")
     assert r["has_buy_box"] and r["price"] is None and "changed" in r["page_warning"]
     assert am.parse_product(product_page("1 €", ""), "B09NHV3CK9")["page_warning"] is None
+
+
+# ---- real pages (17/12), cut down to the parts that are read: tests/fixtures/ -------------------
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+PRODUCT_ES = (FIXTURES / "product-es.html").read_text()
+SEARCH_ES = (FIXTURES / "search-es.html").read_text()
+PRODUCT_GROCERY_ES = (FIXTURES / "product-grocery-es.html").read_text()
+PRODUCT_DE = (FIXTURES / "product-de.html").read_text()
+
+
+def test_real_product_reads_what_it_already_read():
+    r = am.parse_product(PRODUCT_ES, "B0FNWCYLZN", "es")
+    assert r["name"].startswith("Soundcore P31i") and r["price"] == 30.49 and r["currency"] == "EUR"
+    assert (r["seller"], r["shipped_by"], r["delivery_to"]) == ("AnkerDirect ES", "Amazon", "Portugal")
+    assert (r["rating"], r["rating_count"]) == (4.7, 14385)
+
+
+def test_real_product_list_price_and_discount():
+    r = am.parse_product(PRODUCT_ES, "B0FNWCYLZN", "es")
+    assert r["brand"] == "Soundcore"  # no #bylineInfo: it comes from the overview table
+    assert (r["list_price"], r["list_price_label"], r["discount_percent"]) == (71.14, "Recommended Price", 57)
+
+
+def test_real_product_details_category_image_and_bestseller_rank():
+    r = am.parse_product(PRODUCT_ES, "B0FNWCYLZN", "es")
+    d = r["details"]
+    assert d["Model Number"] == "D1202" and d["Product Dimensions"] == "5.75 x 5.75 x 2.93 cm; 59 g"
+    assert d["Impedance (in Ohms)"] == "14.2 Ohms" and "ASIN" not in d and "Customer Reviews" not in d
+    assert len(d) <= 40 and all(len(v) <= 200 for v in d.values())
+    assert r["bestseller_rank"] == "2 in Headphones & Earphones" and "Best Sellers Rank" not in d
+    assert r["category"] == ["Electronics", "Headphones, Earphones & Accessories", "Headphones & Earphones"]
+    assert r["image"] == "https://m.media-amazon.com/images/I/51nHT2kQ1bL._AC_SL1500_.jpg"
+
+
+def test_real_product_variants():
+    v = am.parse_product(PRODUCT_ES, "B0FNWCYLZN", "es")["variants"]
+    assert len(v) == 8
+    assert {"asin": "B0FNWCYLZN", "Colour Name": "Black", "Set name": "P31i", "current": True} in v
+    assert {"asin": "B0GZZ6DCSB", "Colour Name": "Azul Marino", "Set name": "P42i", "current": False} in v
+
+
+def test_product_without_variants_or_tables_does_not_fail():
+    r = am.parse_product(PAGE, "B09NHV3CK9")
+    assert (r["variants"], r["details"], r["category"], r["bestseller_rank"]) == ([], {}, [], None)
+    assert (r["list_price"], r["discount_percent"], r["image"]) == (None, None, None)
+
+
+def test_text_without_the_repeated_price_or_the_details_link():
+    r = am.parse_product(PRODUCT_ES, "B0FNWCYLZN", "es")
+    assert "€ 29 . 99" not in r["other_offers"] and "€29.99" in r["other_offers"]
+    assert r["delivery"] == "FREE delivery Saturday, 26 December on your first order"
+
+
+def test_real_search_whole_badge_list_price_and_unit_price():
+    r = {x["asin"]: x for x in am.parse_search(SEARCH_ES, 10, "es")}
+    assert r["B0FNWCYLZN"]["badge"] == "Amazon's Choice"
+    assert (r["B0FNWCYLZN"]["price"], r["B0FNWCYLZN"]["list_price"], r["B0FNWCYLZN"]["list_price_label"]) == (30.49, 71.14, "Recommended")
+    p20 = r["B0BTYCRJSS"]
+    assert (p20["price"], p20["list_price"], p20["list_price_label"]) == (18.29, 23.37, "Median")
+    assert (p20["unit_price"], p20["unit"]) == (9.15, "count")
+    assert (r["B0HRV6NDD3"]["list_price"], r["B0HRV6NDD3"]["unit_price"]) == (None, None)
+
+
+def test_status_reads_pages_left():
+    s = am.read_state()
+    s["pages"] = 36
+    am.write_state(s)
+    r = am.status()
+    assert r["pages_left_today"] == am.DAILY_PAGES - 36 and r["cap"] == am.DAILY_PAGES and r["stopped"] is None
+    am.write_state(s | {"challenge": "waf, HTTP 200"})
+    assert am.status()["stopped"] == "waf, HTTP 200"
+
+
+def test_real_grocery_product_list_price_unit_price_and_new_table():
+    # Coffee: #corePrice comes before the block with the strike-through, and the technical table is the "voyager" one.
+    r = am.parse_product(PRODUCT_GROCERY_ES, "B00XA1QNAM", "es")
+    assert (r["price"], r["list_price"], r["list_price_label"], r["discount_percent"]) == (14.94, 18.95, "Recommended Price", 21)
+    assert (r["unit_price"], r["unit"]) == (14.94, "kg")
+    assert r["bestseller_rank"] == "28 in Grocery · 4 in Roasted Whole Coffee Beans"
+    assert r["details"]["Coffee Roast Level"] == "Medium Roast" and r["brand"] == "Bonka"
+    assert r["category"][:3] == ["Grocery", "Drinks", "Coffee"]
+    assert any(v.get("Size Name") == "1 kg (Paquete de 2)" for v in r["variants"])
+
+
+def test_real_german_product_rrp_and_paid_shipping():
+    # The same P31i on the de site: 37.99 EUR plus 7.64 EUR shipping, against 30.49 EUR and free shipping on es.
+    r = am.parse_product(PRODUCT_DE, "B0FNWCYLZN", "de")
+    assert (r["price"], r["list_price"], r["list_price_label"], r["discount_percent"]) == (37.99, 69.99, "RRP", 46)
+    assert r["delivery"] == "€7.64 delivery Saturday, 26 December" and am.shipping_cost(r["delivery"]) == 7.64
+    assert r["bestseller_rank"] == "33 in Electronics & Photo · 2 in In-Ear Headphones"
+    assert r["seller"] == "AnkerDirect DE" and r["delivery_to"] == "Portugal"
