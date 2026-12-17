@@ -43,15 +43,20 @@ All tools return JSON. A refusal comes back as a tool error with the reason; do 
 `max_price`, `min_rating`.
 - `order`: `relevance`, `price_asc`, `price_desc`, `rating`, `newest`.
 - The price filters are sent to Amazon as URL parameters and also applied locally; the rating filter is local.
-- Result fields: `name`, `asin`, `link`, `price`, `currency`, `rating`, `rating_count`, `badge`, `coupon`,
-  `prime`, `delivery`, `other_offers`, `sponsored`.
+- Result fields: `name`, `asin`, `link`, `price`, `currency`, `list_price` and `list_price_label` (the
+  struck-through price and the name the page gives it, e.g. "Recommended", "RRP", "Median"), `unit_price` and
+  `unit` (e.g. 9.15 per "count"), `rating`, `rating_count`, `badge`, `coupon`, `prime`, `delivery`,
+  `other_offers`, `sponsored`.
 - Top level: `market`, `page`, `delivery_to`, `delivery_warning`, `page_warning`, `results`.
 
 **`product`**: `link_or_asin`, `market`. An explicit market wins over the one in the link.
 - Fields: `name`, `asin`, `link`, `market`, `brand`, `has_buy_box`, `price`, `currency`, `seller`,
-  `shipped_by`, `delivery`, `availability`, `other_offers`, `delivery_to`, `delivery_warning`, `rating`,
-  `rating_count`, `bought_recently`, `features`, `reviews` (top reviews from the page: `stars`, `title`,
-  `date`, `text`), `page_warning`.
+  `list_price`, `list_price_label`, `discount_percent`, `unit_price`, `unit`, `shipped_by`, `delivery`,
+  `availability`, `other_offers`, `delivery_to`, `delivery_warning`, `rating`, `rating_count`,
+  `bought_recently`, `features`, `details` (technical details, field names in the page's language),
+  `bestseller_rank`, `category` (breadcrumb), `image`, `variants` (colour, size... each with its own `asin`
+  and a `current` flag), `reviews` (top reviews from the page: `stars`, `title`, `date`, `text`),
+  `page_warning`.
 - With no buy box it does one extra search for the ASIN in the same market to get the other offers. It never
   opens `/gp/offer-listing`.
 
@@ -60,6 +65,9 @@ All tools return JSON. A refusal comes back as a tool error with the reason; do 
   and `left_out` with a reason for each market dropped.
 - A market is dropped when it has no buy box, no price in EUR, or (if a delivery country is set) a
   delivery warning. It stops early on a challenge or when the daily cap is reached.
+
+**`status`**: no arguments, opens no page. Returns the day's state (`day`, `pages`, `challenge`) plus `cap`
+(the daily page cap), `pages_left_today` and `stopped` (the reason, or null).
 
 `page_warning` is set when more than half of the search results have no price, or a buy box has no price.
 It usually means Amazon changed the markup.
@@ -71,7 +79,7 @@ amazon-eu-mcp                      # stdio MCP server
 amazon-eu-mcp search "ssd 500gb" de
 amazon-eu-mcp product B08M25YBY3 es
 amazon-eu-mcp compare B08M25YBY3 es de fr
-amazon-eu-mcp status               # today's page count and any recorded challenge
+amazon-eu-mcp status               # today's page count, pages left and any recorded challenge
 amazon-eu-mcp resume               # clear a recorded challenge, by hand
 ```
 

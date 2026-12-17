@@ -28,6 +28,7 @@ Configuration, all optional, from the environment:
 The ideas for telling Amazon's challenge pages apart come from thenabbu/amazon-mcp (MIT). No code was copied.
 """
 import asyncio
+import copy
 import fcntl
 import json
 import os
@@ -255,15 +256,48 @@ def delivery_warning(to: str | None) -> str | None:
             "to you may be different.")
 
 
+def _clean(el) -> str:
+    """The text of a node on one line, without scripts or the visual copy of the price ("€29.99 € 29 . 99").
+    Works on a copy: the soup is not changed."""
+    el = copy.copy(el)
+    for junk in el.select("script, style, .a-price [aria-hidden=true]"):
+        junk.decompose()
+    return re.sub(r"\s+", " ", el.get_text(" ", strip=True).replace("\u200e", "").replace("\u200f", "")).strip()
+
+
 def _text(node, *selectors: str, limit: int = 300) -> str | None:
     for s in selectors:
         for el in node.select(s):
-            for junk in el.select("script, style"):
-                junk.decompose()
-            t = re.sub(r"\s+", " ", el.get_text(" ", strip=True))
-            if t:
+            if t := _clean(el):
                 return t[:limit]
     return None
+
+
+def _without_details(t: str | None) -> str | None:
+    """"... on your first order. Details" without the link text at the end, in each language."""
+    return re.sub(r"\.?\s*\b(Details|Detalles|Détails|Dettagli|Szczegóły|Detaljer)$", "", t) if t else t
+
+
+def _reference(node) -> tuple[float | None, str | None]:
+    """The struck-through price and the name the page gives it ("Recommended Price", "RRP", "Median"...)."""
+    p = node.select_one('.a-price.a-text-price[data-a-strike="true"]')
+    off = p.select_one(".a-offscreen") if p else None
+    if not off:
+        return None, None
+    parent = copy.copy(p.parent)
+    for x in parent.select(".a-price"):
+        x.decompose()
+    return parse_price(off.get_text()), (_clean(parent).rstrip(": ") or None)
+
+
+def _per_unit(node) -> tuple[float | None, str | None]:
+    """"(€9.15/count)", "(12,20 €/kg)" to (9.15, "count")."""
+    for p in node.select(".a-price.a-text-price:not([data-a-strike])"):
+        m = re.search(r"/\s*([^\s)]+)", _clean(p.parent))
+        off = p.select_one(".a-offscreen")
+        if m and off:
+            return parse_price(off.get_text()), m.group(1)
+    return None, None
 
 
 def _price(node, *selectors: str) -> tuple[float | None, str | None]:
@@ -289,13 +323,16 @@ def parse_search(html: str, limit: int, m: str = "de") -> list[dict]:
         if not c["data-asin"] or not name:
             continue
         v, raw = _price(c, ".a-price:not(.a-text-price)")
+        list_price, list_label = _reference(c)
+        unit_price, unit = _per_unit(c)
         ratings = re.search(r"\((\d[^()]{0,12})\)", _text(c, '[data-cy="reviews-block"]') or "")
         out.append({
             "name": name, "asin": c["data-asin"], "link": f"https://{host}/dp/{c['data-asin']}",
             "price": v, "currency": parse_currency(raw, default_currency),
+            "list_price": list_price, "list_price_label": list_label, "unit_price": unit_price, "unit": unit,
             "rating": parse_stars(_text(c, '[data-cy="reviews-block"] span.a-icon-alt', "span.a-icon-alt")),
             "rating_count": parse_count(ratings.group(1)) if ratings else None,
-            "badge": _text(c, ".a-badge-text"),
+            "badge": _text(c, ".a-badge-label-inner, .a-badge-text"),  # "Amazon's" and "Choice" come in two nodes
             "coupon": _text(c, '[data-component-type="s-coupon-component"]', ".s-coupon-unclipped"),
             "prime": bool(c.select_one("i.a-icon-prime")),
             "delivery": _text(c, '[data-cy="delivery-recipe"]'),
@@ -325,6 +362,50 @@ def parse_reviews(s, count: int = 5) -> list[dict]:
     return out
 
 
+BESTSELLER = re.compile(r"best\s*sellers|más vendidos|bestseller|meilleures ventes|classifica|bestsellerów|topplista", re.I)
+EXCLUDED_DETAILS = re.compile(r"^asin$|review|valoraci|opini|rezension|commentaires|recensioni|recenzje|recensioner", re.I)
+
+
+def details(s, count: int = 40) -> tuple[dict, str | None]:
+    """(field -> value, bestseller rank): the overview at the top, the detail bullets and the technical
+    tables, in this order, and the first one wins. The names come in the page's language."""
+    pairs = [(tds[0], tds[1]) for tr in s.select("#productOverview_feature_div tr, #poExpander tr")  # grocery: only #poExpander
+             if len(tds := tr.select("td")) == 2]
+    for li in s.select("#detailBullets_feature_div li"):
+        k, _, v = _clean(li).partition(":")
+        pairs.append((k, v))
+    # Technical tables: the old ones (#prodDetails) and the newer "voyager" ones (grocery, in #item_details)
+    pairs += [(tr.th, tr.td) for tr in s.select("#prodDetails tr, [id^=productDetails_] tr, table.voyager-ns-desktop-table tr")
+              if tr.th and tr.td]
+    d, rank = {}, None
+    for k, v in pairs:
+        k, v = (x if isinstance(x, str) else _clean(x) for x in (k, v))
+        k, v = k.strip(" :"), v.strip(" :")
+        if not k or not v or k in d:
+            continue
+        if BESTSELLER.search(k):  # "28 in Grocery ( See Top 100 in Grocery ) 4 in ..." to "28 in Grocery · 4 in ..."
+            rank = rank or re.sub(r"\s*\([^()]*100[^()]*\)\s*", " · ", v).strip(" ·")[:200]
+        elif not EXCLUDED_DETAILS.search(k) and len(d) < count:
+            d[k] = v[:200]
+    return d, rank
+
+
+def variants(html: str, count: int = 40) -> list[dict]:
+    """Colour, size, model...: one ASIN per combination, from the selector data that comes in the page."""
+    def json_of(key: str):
+        m = re.search(rf'"{key}"\s*:\s*(\[[^\]]*\]|\{{[^}}]*\}}|"[^"]*")', html)
+        try:
+            return json.loads(m.group(1)) if m else None
+        except ValueError:
+            return None
+    dims, names, values = json_of("dimensions"), json_of("variationDisplayLabels") or {}, json_of("dimensionValuesDisplayData")
+    if not isinstance(dims, list) or not isinstance(values, dict):
+        return []
+    current = json_of("currentAsin")
+    return [{"asin": a} | {names.get(d, d): v for d, v in zip(dims, vs)} | {"current": a == current}
+            for a, vs in list(values.items())[:count] if isinstance(vs, list)]
+
+
 def parse_product(html: str, asin: str, m: str = "de") -> dict:
     from bs4 import BeautifulSoup
     host, default_currency = MARKETS[m]
@@ -338,16 +419,27 @@ def parse_product(html: str, asin: str, m: str = "de") -> dict:
     buy_box = not s.select_one("#buybox-see-all-buying-choices, #unqualifiedBuyBox, #outOfStock")
     v, raw = _price(s, "#corePriceDisplay_desktop_feature_div .priceToPay",
                     "#corePrice_feature_div .a-price:not(.a-text-price)") if buy_box else (None, None)
+    # select_one with a comma gives the first in the page, and on grocery pages #corePrice came first, without the strike-through
+    block = (s.select_one("#corePriceDisplay_desktop_feature_div") or s.select_one("#corePrice_feature_div")) if buy_box else None
+    list_price, list_label = _reference(block) if block else (None, None)
+    unit_price, unit = _per_unit(block) if block else (None, None)
+    discount = re.search(r"(\d{1,2})\s*%", _text(block, ".savingsPercentage") or "") if block else None
     popover = s.select_one("#acrPopover")
+    image = s.select_one("#landingImage, #imgBlkFront, #main-image")
+    image = image and (image.get("data-old-hires") or image.get("src"))
+    table, rank = details(s)
     to = _text(s, "#glow-ingress-line2")
     return {
         "name": name, "asin": asin, "link": f"https://{host}/dp/{asin}", "market": m,
-        "brand": _text(s, "#bylineInfo"),
+        "brand": _text(s, ".po-brand td:nth-of-type(2)", "#bylineInfo"),
         "has_buy_box": buy_box,
         "price": v, "currency": parse_currency(raw, default_currency),
+        "list_price": list_price, "list_price_label": list_label,
+        "discount_percent": int(discount.group(1)) if discount else None,
+        "unit_price": unit_price, "unit": unit,
         "seller": _text(s, "#sellerProfileTriggerId", "#merchantInfoFeature_feature_div .offer-display-feature-text-message") if buy_box else None,
         "shipped_by": _text(s, "#fulfillerInfoFeature_feature_div .offer-display-feature-text-message") if buy_box else None,
-        "delivery": _text(s, "#mir-layout-DELIVERY_BLOCK-slot-PRIMARY_DELIVERY_MESSAGE_LARGE", "#deliveryBlockMessage") if buy_box else None,
+        "delivery": _without_details(_text(s, "#mir-layout-DELIVERY_BLOCK-slot-PRIMARY_DELIVERY_MESSAGE_LARGE", "#deliveryBlockMessage")) if buy_box else None,
         "availability": _text(s, "#availability"),
         "other_offers": _text(s, "#dynamic-aod-ingress-box", "#olpLinkWidget_feature_div", "#buybox-see-all-buying-choices"),
         "delivery_to": to,
@@ -356,6 +448,10 @@ def parse_product(html: str, asin: str, m: str = "de") -> dict:
         "rating_count": parse_count(_text(s, "#acrCustomerReviewText")),
         "bought_recently": _text(s, "#social-proofing-faceout-title-tk_bought"),
         "features": [t for li in s.select("#feature-bullets li") if (t := _text(li, "span", limit=250))][:8],
+        "details": table, "bestseller_rank": rank,
+        "category": [t for a in s.select("#wayfinding-breadcrumbs_feature_div li a") if (t := _clean(a))],
+        "image": image if image and image.startswith("https://") else None,
+        "variants": variants(html),
         "reviews": parse_reviews(s),
         "page_warning": ("There is a buy box but I could not read the price: Amazon may have changed the page."
                          if buy_box and v is None else None),
@@ -460,6 +556,12 @@ def compare(link_or_asin: str, markets: list[str] | None = None) -> dict:
             "left_out": left_out}
 
 
+def status() -> dict:
+    """The day's state: pages opened, the cap, pages left, and whether (and why) the day is stopped."""
+    s = read_state()
+    return s | {"cap": DAILY_PAGES, "pages_left_today": max(0, DAILY_PAGES - s["pages"]), "stopped": s["challenge"]}
+
+
 def server():
     from mcp.server.mcpserver import MCPServer
     from mcp.server.mcpserver.exceptions import ToolError
@@ -482,15 +584,18 @@ def server():
     async def _search(query: str, market: str | None = None, count: int = 10, page: int = 1,
                       order: str = "relevance", min_price: float | None = None,
                       max_price: float | None = None, min_rating: float | None = None) -> dict:
-        """Search results: name, ASIN, link, price and currency, rating, rating count, badge, coupon, delivery.
-        market: es, fr, de, it, nl, be, pl, se, uk, us (default from AMAZON_MCP_MARKET). order: relevance,
-        price_asc, price_desc, rating, newest. Does not say who sells it: that is on the product page."""
+        """Search results: name, ASIN, link, price and currency, struck-through list price and the name the page
+        gives it ("Recommended", "Median"...), unit price (€/kg...) and unit, rating, rating count, badge, coupon,
+        delivery. market: es, fr, de, it, nl, be, pl, se, uk, us (default from AMAZON_MCP_MARKET). order:
+        relevance, price_asc, price_desc, rating, newest. Does not say who sells it: that is on the product page."""
         return await run(search, query, market, count, page, order, min_price, max_price, min_rating)
 
     @s.tool(name="product")
     async def _product(link_or_asin: str, market: str | None = None) -> dict:
-        """A product page: price, seller, who ships it, delivery, rating, features and the top reviews. With
-        market, opens the same ASIN on that site. Without a buy box it falls back to a search for the ASIN."""
+        """A product page: price, list price and discount, unit price, seller, who ships it, delivery, rating,
+        features, technical details (in the page's language), bestseller rank, category, image, variants
+        (colour, size... each with its own ASIN) and the top reviews. With market, opens the same ASIN on that
+        site. Without a buy box it falls back to a search for the ASIN."""
         return await run(product, link_or_asin, market)
 
     @s.tool(name="compare")
@@ -498,6 +603,12 @@ def server():
         """The same product on several sites (es, de, fr, it, nl, be by default), sorted by price plus
         shipping. One page per market; whatever is left out says why."""
         return await run(compare, link_or_asin, markets)
+
+    @s.tool(name="status")
+    async def _status() -> dict:
+        """Pages left today, the daily page cap, and whether Amazon stopped the day (and why). Opens no page:
+        call it before a series of searches or a compare."""
+        return await run(status)
 
     return s
 
@@ -514,7 +625,7 @@ def main(a: list[str]) -> int:
         elif a[0] == "compare" and len(a) >= 2:
             r = compare(a[1], a[2:] or None)
         elif a[0] == "status":
-            r = read_state() | {"cap": DAILY_PAGES}
+            r = status()
         elif a[0] == "resume":
             r = read_state() | {"challenge": None}
             write_state(r)
