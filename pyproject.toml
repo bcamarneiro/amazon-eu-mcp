@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "amazon-eu-mcp"
+version = "0.1.0"
+description = "MCP server that reads Amazon product and search pages (EU, UK, US) through a real Chrome window"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = ["mcp==2.3.0", "playwright==1.66.0", "beautifulsoup4==4.13.4"]
+
+[project.scripts]
+amazon-eu-mcp = "amazon_eu_mcp:cli"
+
+[tool.hatch.build.targets.wheel]
+include = ["amazon_eu_mcp.py"]
+
+[tool.hatch.build.targets.sdist]
+include = ["amazon_eu_mcp.py", "tests", "README.md", "LICENSE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
