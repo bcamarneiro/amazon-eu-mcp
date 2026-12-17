@@ -18,6 +18,7 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(am, "STATE", tmp_path / "state.json")
     monkeypatch.setattr(am, "PROFILE", tmp_path / "x/profile")
     monkeypatch.setattr(am, "LOCK", tmp_path / "x/lock")
+    monkeypatch.setattr(am, "_recent", {})  # pages read a moment ago: each test starts with none
     monkeypatch.delenv("AMAZON_MCP_DELIVERY_COUNTRY", raising=False)
     monkeypatch.delenv("AMAZON_MCP_MARKET", raising=False)
 
@@ -330,7 +331,11 @@ def test_no_buy_box_falls_back_to_a_search_in_the_same_market_and_never_the_offe
                                  ("€10.41 delivery 24 - 28 December . Details", 10.41),
                                  ("EUR 18.09 delivery 19 - 21 December", 18.09), ("Livraison à 3,99 € mardi", 3.99),
                                  ("Envío GRATIS el lunes", 0.0), ("Livraison GRATUITE", 0.0),
-                                 ("Delivery 22 December", None), (None, None)])
+                                 ("Delivery 22 December", None), (None, None),
+                                 # free only for people who never bought: without an account the normal cost does not show
+                                 ("FREE delivery Saturday, 26 December on your first order", None),
+                                 ("FREE delivery on your first eligible order.", None),
+                                 ("Envío GRATIS en tu primer pedido", None)])
 def test_shipping_cost(t, v):
     assert am.shipping_cost(t) == v
 
@@ -506,3 +511,127 @@ def test_real_german_product_rrp_and_paid_shipping():
     assert r["delivery"] == "€7.64 delivery Saturday, 26 December" and am.shipping_cost(r["delivery"]) == 7.64
     assert r["bestseller_rank"] == "33 in Electronics & Photo · 2 in In-Ear Headphones"
     assert r["seller"] == "AnkerDirect DE" and r["delivery_to"] == "Portugal"
+
+
+def test_compare_does_not_count_the_free_shipping_of_the_first_order(monkeypatch):
+    pages = {"www.amazon.es": product_page("30,49 €", "FREE delivery Saturday, 26 December on your first order"),
+             "www.amazon.de": product_page("37,99 €", "€7.64 delivery Saturday, 26 December")}
+    monkeypatch.setattr(am, "open_page", lambda url: pages[url.split("/")[2]])
+    r = am.compare("B0FNWCYLZN", ["es", "de"])
+    assert [(o["market"], o["shipping"], o["total"]) for o in r["offers"]] == [("de", 7.64, 45.63), ("es", None, None)]
+    assert "first order" in r["offers"][1]["note"] and r["offers"][0]["note"] is None
+
+
+# ---- recent pages, lowercase ASINs, short links, sponsored results, waiting limit ----------------
+
+def test_open_page_reuses_the_same_page_for_half_an_hour(monkeypatch):
+    calls = []
+
+    def navigate(url):
+        calls.append(url)
+        return "<html>" + "x" * 30_000 + "</html>", 200, url
+    monkeypatch.setattr(am, "navigate", navigate)
+    u = "https://www.amazon.es/dp/B0FNWCYLZN"
+    assert am.open_page(u) == am.open_page(u)
+    assert len(calls) == 1 and am.read_state()["pages"] == 1
+    am._recent[u] = (am.time.time() - am.RECENT_MIN * 60 - 1, "old")
+    assert am.open_page(u) != "old" and len(calls) == 2
+
+
+def test_open_page_keeps_at_most_ten_pages(monkeypatch):
+    monkeypatch.setattr(am, "navigate", lambda url: ("<html>" + "x" * 30_000 + "</html>", 200, url))
+    for i in range(12):
+        am.open_page(f"https://www.amazon.es/dp/B0000000{i:02d}")
+    assert len(am._recent) == 10 and "https://www.amazon.es/dp/B000000000" not in am._recent
+
+
+def test_open_page_does_not_keep_what_failed(monkeypatch):
+    monkeypatch.setattr(am, "navigate", lambda url: ("<title>Page Not Found</title>", 404, url))
+    u = "https://www.amazon.es/dp/B000000000"
+    for _ in range(2):
+        with pytest.raises(am.Refusal):
+            am.open_page(u)
+    assert am.read_state()["pages"] == 2 and not am._recent
+
+
+def test_lowercase_asin_but_not_any_word():
+    assert am.parse_asin("b08m25yby3") == (None, "B08M25YBY3")
+    assert am.parse_asin(" 840827868x ") == (None, "840827868X")  # ISBN-10
+    assert am.parse_asin("https://www.amazon.es/dp/b08m25yby3?th=1") == ("es", "B08M25YBY3")
+    with pytest.raises(am.Refusal):
+        am.parse_asin("headphones")  # ten letters do not make an ASIN
+
+
+class Opener:
+    """amzn.eu answers with a 301; urllib, not following it, raises it as an HTTPError."""
+    def __init__(self, target):
+        self.target, self.requests = target, []
+
+    def open(self, req, timeout):
+        self.requests.append(req.full_url)
+        raise am.urllib.error.HTTPError(req.full_url, 301, "Moved", {"Location": self.target}, None)
+
+
+def test_short_link_from_the_phone(monkeypatch):
+    op = Opener("https://www.amazon.es/dp/B0FNWCYLZN?ref=cm_sw_r_cp_ud_dp_X&th=1")
+    monkeypatch.setattr(am.urllib.request, "build_opener", lambda *a: op)
+    share = "Soundcore by Anker P31i Wireless Earbuds https://amzn.eu/d/0aBcDeF "
+    assert am.resolve_target(share) == ("es", "B0FNWCYLZN")
+    assert op.requests == ["https://amzn.eu/d/0aBcDeF"] and am.read_state()["pages"] == 1
+    assert am.resolve_target("B0FNWCYLZN") == (None, "B0FNWCYLZN") and len(op.requests) == 1  # no network
+
+
+def test_short_link_pointing_elsewhere_or_looking_short(monkeypatch):
+    monkeypatch.setattr(am.urllib.request, "build_opener", lambda *a: Opener("https://evil.example/dp/B0FNWCYLZN"))
+    with pytest.raises(am.Refusal):
+        am.resolve_target("https://amzn.eu/d/0aBcDeF")
+    with pytest.raises(am.Refusal):
+        am.resolve_target("https://amzn.eu.evil.example/d/0aBcDeF")  # not amzn.eu: not even requested
+
+
+def test_short_link_without_a_target(monkeypatch):
+    class Empty:
+        def open(self, req, timeout):
+            raise am.urllib.error.HTTPError(req.full_url, 200, "OK", {}, None)
+    monkeypatch.setattr(am.urllib.request, "build_opener", lambda *a: Empty())
+    with pytest.raises(am.Refusal, match="full link"):
+        am.resolve_target("amzn.eu/d/0aBcDeF")
+
+
+def test_product_and_compare_take_short_links(monkeypatch):
+    monkeypatch.setattr(am.urllib.request, "build_opener", lambda *a: Opener("https://www.amazon.de/dp/B0FNWCYLZN"))
+    opened = []
+    monkeypatch.setattr(am, "open_page", lambda url: opened.append(url) or product_page("10 €", "FREE delivery"))
+    assert am.product("https://a.co/d/xyz")["asin"] == "B0FNWCYLZN"
+    assert am.compare("https://amzn.to/xyz", ["es"])["asin"] == "B0FNWCYLZN"
+    assert opened == ["https://www.amazon.de/dp/B0FNWCYLZN", "https://www.amazon.es/dp/B0FNWCYLZN"]
+
+
+def sponsor_card(asin, cls="", href=None):
+    return (f'<div data-component-type="s-search-result" data-asin="{asin}" class="s-result-item {cls}">'
+            f'<a href="{href or "/dp/" + asin}"><h2>Product {asin}</h2></a>'
+            f'<span class="a-price"><span class="a-offscreen">10,00 €</span></span></div>')
+
+
+def test_search_leaves_out_sponsored_results_unless_asked(monkeypatch):
+    html = (sponsor_card("B000000001") + sponsor_card("B000000002", cls="AdHolder")
+            + sponsor_card("B000000003", href="/sspa/click?spc=x") + sponsor_card("B000000004"))
+    monkeypatch.setattr(am, "open_page", lambda url: html)
+    assert [x["asin"] for x in am.search("ssd")["results"]] == ["B000000001", "B000000004"]
+    everything = am.search("ssd", include_sponsored=True)["results"]
+    assert [x["sponsored"] for x in everything] == [False, True, True, False]
+
+
+def test_turn_gives_up_if_another_session_has_amazon(monkeypatch):
+    import fcntl
+    monkeypatch.setattr(am, "WAIT_TURN", 0.3)
+    am.LOCK.parent.mkdir(parents=True)
+    with open(am.LOCK, "w") as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        with pytest.raises(am.Refusal, match="Another session"):
+            with am.turn():
+                pass
+    assert am.read_state()["pages"] == 0
+    with am.turn():  # released, goes through
+        pass
+    assert am.read_state()["pages"] == 1
