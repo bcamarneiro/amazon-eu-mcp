@@ -88,7 +88,7 @@ def turn():
         fcntl.flock(f, fcntl.LOCK_EX)
         s = read_state()
         if s["challenge"]:
-            raise Refusal(f"Amazon asked for proof that I am not a robot ({s['challenge']}). Stopped until tomorrow.")
+            raise Refusal(f"Amazon turned me away earlier today ({s['challenge']}). Stopped until tomorrow.")
         if s["pages"] >= DAILY_PAGES:
             raise Refusal(f"Already opened {DAILY_PAGES} Amazon pages today, which is the cap. Try tomorrow.")
         s["pages"] += 1
@@ -148,24 +148,44 @@ def pass_challenge(pg, code: int) -> tuple[str, int]:
     return html, code
 
 
-def open_page(url: str) -> str:
-    """The page HTML, through the local Chrome, with its own profile."""
+def redirected_home(html: str, host: str) -> bool:
+    """Amazon served its home page (canonical pointing at the site root) instead of the page asked for.
+    It does this to clients it does not accept; in our tests the next page got a 503."""
+    m = re.search(r"<link[^>]*rel=[\"']canonical[\"'][^>]*>", html[:400_000])
+    h = re.search(r"href=[\"']([^\"']+)", m.group(0)) if m else None
+    return bool(h) and h.group(1).rstrip("/") == f"https://{host}"
+
+
+def navigate(url: str) -> tuple[str, int, str]:
+    """(HTML, HTTP status, final URL) through the local Chrome, with its own profile. Runs inside turn()."""
     from playwright.sync_api import sync_playwright
-    host = urlparse(url).hostname
-    with turn(), sync_playwright() as p:
+    with sync_playwright() as p:
         ctx = p.chromium.launch_persistent_context(str(PROFILE), channel="chrome", headless=False)
         try:
             pg = ctx.pages[0] if ctx.pages else ctx.new_page()
             r = pg.goto(url, wait_until="domcontentloaded", timeout=45_000)
             pg.wait_for_timeout(2500)
             html, code = pass_challenge(pg, r.status if r else 0)
-            final = pg.url
+            return html, code, pg.url
         finally:
             ctx.close()
-    if urlparse(final).hostname != host:
-        raise Refusal(f"The page left {host} for {urlparse(final).hostname}; I did not read it.")
-    if dead_page(html, code):
-        raise Refusal("Amazon says this page does not exist.")
+
+
+def open_page(url: str) -> str:
+    """The page HTML, checked: same site, alive, and not swapped for the home page."""
+    host = urlparse(url).hostname or ""
+    with turn():
+        html, code, final = navigate(url)
+        if urlparse(final).hostname != host:
+            raise Refusal(f"The page left {host} for {urlparse(final).hostname}; I did not read it.")
+        if dead_page(html, code):
+            raise Refusal("Amazon says this page does not exist.")
+        if "/dp/" in url and redirected_home(html, host):
+            s = read_state()
+            s["challenge"] = "redirected to the home page"
+            write_state(s)
+            raise Refusal("Amazon served its home page instead of the product: that is how it turns away a "
+                          "client it does not accept. Stopped until tomorrow.")
     return html
 
 
@@ -311,6 +331,9 @@ def parse_product(html: str, asin: str, m: str = "de") -> dict:
     s = BeautifulSoup(html, "html.parser")
     name = _text(s, "#productTitle")
     if not name:
+        if redirected_home(html, host):
+            raise Refusal("Amazon served its home page instead of the product: that is how it turns away a "
+                          "client it does not accept.")
         raise Refusal("The page opened but has no product details; Amazon may have changed its markup.")
     buy_box = not s.select_one("#buybox-see-all-buying-choices, #unqualifiedBuyBox, #outOfStock")
     v, raw = _price(s, "#corePriceDisplay_desktop_feature_div .priceToPay",

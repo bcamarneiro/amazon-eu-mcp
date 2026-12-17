@@ -100,10 +100,36 @@ def test_daily_cap():
 
 def test_challenge_recorded_for_the_day():
     am.write_state(am.read_state() | {"challenge": "image, HTTP 503"})
-    with pytest.raises(am.Refusal, match="robot"):
+    with pytest.raises(am.Refusal, match="turned me away"):
         with am.turn():
             pass
     assert am.read_state()["pages"] == 0
+
+
+HOME = ('<html><head><title>Amazon.es: compra online</title>'
+        '<link rel="canonical" href="https://www.amazon.es/"></head><body>pageType=g</body></html>')
+
+
+def test_product_swapped_for_the_home_page_stops_the_day(monkeypatch):
+    monkeypatch.setattr(am, "navigate", lambda url: (HOME, 200, "https://www.amazon.es/"))
+    with pytest.raises(am.Refusal, match="home page"):
+        am.open_page("https://www.amazon.es/dp/B09NHV3CK9")
+    assert "home page" in am.read_state()["challenge"]
+    with pytest.raises(am.Refusal, match="turned me away"):
+        am.open_page("https://www.amazon.es/dp/B09NHV3CK9")
+
+
+def test_search_with_a_root_canonical_is_not_a_redirect(monkeypatch):
+    monkeypatch.setattr(am, "navigate", lambda url: (HOME, 200, url))
+    assert am.open_page("https://www.amazon.es/s?k=ssd") == HOME
+    assert am.read_state()["challenge"] is None
+
+
+def test_parse_product_names_the_home_page_redirect():
+    with pytest.raises(am.Refusal, match="home page"):
+        am.parse_product(HOME, "B09NHV3CK9", "es")
+    with pytest.raises(am.Refusal, match="markup"):
+        am.parse_product("<html></html>", "B09NHV3CK9", "es")
 
 
 def test_tomorrow_starts_again():

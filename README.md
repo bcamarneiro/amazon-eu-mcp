@@ -93,6 +93,8 @@ amazon-eu-mcp resume               # clear a recorded challenge, by hand
   gets one click. Anything else (image captcha, AWS WAF, HTTP 429/503) is recorded for the day and every
   page is refused until the next day or `resume`. Only small pages (under 20000 bytes) count as challenges.
   The 404 "dog page" is recognised first and is not a challenge.
+- A product page answered with the home page (canonical pointing at the site root) is how Amazon turns
+  away a client it does not accept; it is recorded for the day like a challenge.
 
 ## Tests
 
